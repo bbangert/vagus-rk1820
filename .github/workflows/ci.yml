@@ -27,7 +27,7 @@ jobs:
 
       - name: No binaries or packages in the repo
         run: |
-          found=$(git ls-files -z | xargs -0 file --mime-type | grep -Ev ': (text/|inode/x-empty|application/json)' || true)
+          found=$(git ls-files -z | xargs -0 file --mime-type | grep -Ev ':[[:space:]]+(text/|inode/x-empty)' || true)
           [ -z "$found" ] || { echo "::error::non-text files: $found"; exit 1; }
 
   test:
