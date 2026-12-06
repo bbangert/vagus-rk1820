@@ -39,7 +39,7 @@ from it is checked against its own pin before it runs.
 2. Install **RK1820 accelerator** and start it. It starts on every boot by
    itself from then on.
 3. The log shows `card 0000:01:00.0 is Online, health OK` once the card is
-   ready, a second or two after the firmware push.
+   ready: about 6 s after the first start when the card needed firmware.
 
 ### Without network
 
@@ -72,6 +72,9 @@ package as the running proxy and firmware (they must be the same build), and
 `/share/rk1820/current/VERSION` names it. The image needs glibc 2.17 or newer
 and libstdc++.
 
+Clients choose cores with the core mask; concurrent clients should use
+different cores.
+
 A client started before the card is ready fails to connect; retry, or give the
 client `startup: application` so it starts after this app's `initialize`
 stage.
@@ -91,11 +94,17 @@ added capabilities and access to the card's device node only.
 
 ## Known limits
 
-- **One model at a time.** The card is reported to hold one loaded model;
-  concurrent clients may conflict.
+- **Concurrent clients need separate cores.** The card has eight NPU cores,
+  and a model's core count is fixed when it is converted (`core_num` in
+  RKNN3-Toolkit's config). Two clients running at once on different cores (a
+  detector on core mask 0x01 with a re-ID model on 0x02, and two detectors on
+  0x01 and 0x02) each ran at their solo speed. A core mask wider than the
+  model was built for is rejected (`core_mask 0x3 does not match core number
+  1`). More than two concurrent clients, and clients sharing one core, have not
+  been measured.
 - **Firmware after every boot.** A reboot puts the card back in MaskROM, so
   the firmware is pushed again each boot. Restarting the app does not re-push:
-  a loaded card is left alone.
+  stopping it takes under a second and leaves the card loaded.
 - **Fan noise until the app starts.** The card's fan runs at full speed from
   power-on until its firmware is loaded. Booting without a network connection
   lengthens this, because Vagus holds apps back while it waits for one.

@@ -167,6 +167,7 @@ prune() {
 
 prepare_package() {
 	pkg="$RK1820_DATA/pkg-$DEB_SHA256"
+	deb=
 	delay=$RK1820_RETRY_MIN
 	until [ -d "$pkg" ] && tree_ok "$pkg"; do
 		rm -rf "$pkg"
@@ -178,6 +179,7 @@ prepare_package() {
 		pause "$delay"
 		delay=$(backoff "$delay")
 	done
+	[ -n "$deb" ] || log "using RKNN3 $RKNN3_VERSION from the cached copy in $pkg"
 	for old in "$RK1820_DATA"/pkg-* "$RK1820_DATA"/*.deb; do
 		case $old in "$pkg" | "$RK1820_DATA/$DEB_SHA256.deb") ;; *) rm -rf "$old" ;; esac
 	done
