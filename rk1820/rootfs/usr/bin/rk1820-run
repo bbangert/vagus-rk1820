@@ -1,0 +1,344 @@
+#!/bin/sh
+# Loads the RK1820's firmware and keeps rknn3_transfer_proxy running.
+#
+# The only pcie_upgrade_tool commands used are ld, td and uf. rd wedged the
+# card until a reboot when tried, and wl/el/ul/wtp/wvd/ufx write the card's
+# own storage or OTP.
+set -u
+
+: "${RK1820_PINS:=/etc/rk1820/pins.env}"
+: "${RK1820_DEV:=/dev}"
+: "${RK1820_CONFIG:=/config}"
+: "${RK1820_DATA:=/data}"
+: "${RK1820_SHARE:=/share}"
+: "${RK1820_TMP:=/tmp}"
+: "${RK1820_POLL:=5}"
+: "${RK1820_RETRY_MIN:=30}"
+: "${RK1820_RETRY_MAX:=1800}"
+# The card reports Online about a second after a push and the proxy lists it
+# within a few more; until then "not healthy" is not news.
+: "${RK1820_GRACE:=15}"
+# Below Vagus's 30 s stop grace: a signal waits for the running tool.
+: "${RK1820_TOOL_TIMEOUT:=20}"
+
+# shellcheck source=/dev/null
+. "$RK1820_PINS"
+
+ESC=$(printf '\033')
+pkg=
+bdf=
+proxy_pid=
+proxy_started=0
+waiting=
+said=
+push_delay=$RK1820_RETRY_MIN
+next_push=0
+
+log() {
+	printf 'rk1820: %s\n' "$*"
+	said=
+}
+
+# Logs only when the message changes, so a steady state polled every few
+# seconds does not flood the app log.
+note() {
+	[ "$1" = "$said" ] && return 0
+	log "$1"
+	said=$1
+}
+
+# A signal is not handled while a foreground command runs, so anything long
+# runs in the background under wait, which a signal interrupts.
+background() {
+	"$@" &
+	waiting=$!
+	wait "$waiting"
+	rc=$?
+	waiting=
+	return "$rc"
+}
+
+pause() { background sleep "$1"; }
+
+backoff() {
+	next=$(($1 * 2))
+	[ "$next" -gt "$RK1820_RETRY_MAX" ] && next=$RK1820_RETRY_MAX
+	echo "$next"
+}
+
+pinned() {
+	[ -f "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]
+}
+
+members() {
+	cat <<EOF
+usr/lib/firmware/rknn3_rk1820.img $SHA256_FIRMWARE
+usr/bin/pcie_upgrade_tool $SHA256_UPGRADE_TOOL
+usr/bin/rknn3_transfer_proxy $SHA256_PROXY
+usr/bin/rknn-smi $SHA256_SMI
+usr/lib/librknn3_api.so $SHA256_API
+usr/lib/librknn3_api_rkcp.so $SHA256_API_RKCP
+EOF
+}
+
+tree_ok() {
+	members | while read -r path pin; do
+		if ! pinned "$1/$path" "$pin"; then
+			log "$path in $1 does not match its pin"
+			exit 1
+		fi
+	done
+}
+
+idle_forever() {
+	while :; do pause 3600; done
+}
+
+find_node() {
+	for node in "$RK1820_DEV"/pcie-rkep-*; do
+		[ -e "$node" ] && return 0
+	done
+	return 1
+}
+
+download() {
+	part="$1.part"
+	log "downloading $DEB_NAME from Rockchip's share"
+	if background curl -fsSL --proto =https --proto-redir =https --retry 3 \
+		--connect-timeout 20 --max-time 900 --max-filesize 67108864 \
+		-o "$part" "$DEB_URL"; then
+		if pinned "$part" "$DEB_SHA256"; then
+			mv -f "$part" "$1"
+			return 0
+		fi
+		log "refusing the download: sha256 $(sha256sum "$part" | cut -d' ' -f1) is not the pinned $DEB_SHA256"
+	else
+		log "download failed"
+	fi
+	rm -f "$part"
+	return 1
+}
+
+# Sets deb to a package whose hash is the pin, preferring one the user dropped
+# into /config so an offline board never needs the network.
+find_deb() {
+	for f in "$RK1820_CONFIG"/*.deb; do
+		[ -f "$f" ] || continue
+		if pinned "$f" "$DEB_SHA256"; then
+			deb=$f
+			return 0
+		fi
+		log "refusing $f: sha256 $(sha256sum "$f" | cut -d' ' -f1) is not the pinned $DEB_SHA256"
+	done
+	cached="$RK1820_DATA/$DEB_SHA256.deb"
+	if [ -f "$cached" ]; then
+		if pinned "$cached" "$DEB_SHA256"; then
+			deb=$cached
+			return 0
+		fi
+		log "cached package does not match its pin; discarding it"
+		rm -f "$cached"
+	fi
+	download "$cached" || return 1
+	deb=$cached
+}
+
+extract() {
+	tmp="$pkg.tmp"
+	rm -rf "$tmp"
+	mkdir -p "$tmp" || return 1
+	# shellcheck disable=SC2046
+	dpkg-deb --fsys-tarfile "$deb" |
+		tar -x --no-same-owner -C "$tmp" -f - $(members | sed 's|^\([^ ]*\) .*|./\1|')
+	if tree_ok "$tmp"; then
+		mv "$tmp" "$pkg"
+		return 0
+	fi
+	rm -rf "$tmp"
+	return 1
+}
+
+prune() {
+	for old in "$1"/*; do
+		[ -e "$old" ] || [ -L "$old" ] || continue
+		case ${old##*/} in "$2" | current) ;; *) rm -rf "$old" ;; esac
+	done
+}
+
+prepare_package() {
+	pkg="$RK1820_DATA/pkg-$DEB_SHA256"
+	delay=$RK1820_RETRY_MIN
+	until [ -d "$pkg" ] && tree_ok "$pkg"; do
+		rm -rf "$pkg"
+		if find_deb && extract; then
+			log "using RKNN3 $RKNN3_VERSION from $deb"
+			break
+		fi
+		log "no usable $DEB_NAME yet; put it in this app's config folder or check the network. Retrying in ${delay}s"
+		pause "$delay"
+		delay=$(backoff "$delay")
+	done
+	for old in "$RK1820_DATA"/pkg-* "$RK1820_DATA"/*.deb; do
+		case $old in "$pkg" | "$RK1820_DATA/$DEB_SHA256.deb") ;; *) rm -rf "$old" ;; esac
+	done
+}
+
+# Clients load the library from /share/rk1820/current/lib, so they always get
+# the build that matches the running proxy and firmware. current is switched
+# by rename, never left missing.
+publish_libs() {
+	base="$RK1820_SHARE/rk1820"
+	dest="$base/$DEB_SHA256"
+	if ! pinned "$dest/lib/librknn3_api.so" "$SHA256_API" ||
+		! pinned "$dest/lib/librknn3_api_rkcp.so" "$SHA256_API_RKCP"; then
+		tmp="$base/.$DEB_SHA256.tmp"
+		rm -rf "$tmp"
+		mkdir -p "$tmp/lib" &&
+			cp "$pkg/usr/lib/librknn3_api.so" "$pkg/usr/lib/librknn3_api_rkcp.so" "$tmp/lib/" &&
+			printf 'rknn3 %s\ndeb_sha256 %s\n' "$RKNN3_VERSION" "$DEB_SHA256" >"$tmp/VERSION" &&
+			chmod -R a+rX "$tmp" &&
+			rm -rf "$dest" &&
+			mv "$tmp" "$dest" || return 1
+	fi
+	ln -sfn "$DEB_SHA256" "$base/.current.tmp" &&
+		mv -fT "$base/.current.tmp" "$base/current" || return 1
+	prune "$base" "$DEB_SHA256"
+	log "client libraries published at $base/current/lib"
+}
+
+run() {
+	raw="$RK1820_TMP/rk1820-tool.out"
+	timeout "$RK1820_TOOL_TIMEOUT" "$@" >"$raw" 2>&1
+	rc=$?
+	sed "s/${ESC}\[[0-9;]*m//g" "$raw"
+	return "$rc"
+}
+
+find_bdf() {
+	bdf=$(run "$pkg/usr/bin/pcie_upgrade_tool" ld |
+		sed -n 's/.*Addr=\([0-9A-Fa-f:.]*\).*/\1/p' | head -n 1)
+	case $bdf in
+	[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F].[0-7]) return 0 ;;
+	esac
+	bdf=
+	return 1
+}
+
+# rknn-smi's exit status is no signal (251/252 even when the card is fine); a
+# device row reading Online and OK is.
+healthy() {
+	run "$pkg/usr/bin/rknn-smi" info |
+		grep -Eq '^\|[[:space:]]*[0-9]+[[:space:]]+Online[[:space:]]*\|[[:space:]]*OK([[:space:]]|\|)'
+}
+
+# Only a card in MaskROM gets firmware: pushing to a loaded card resets it
+# under its clients, and a wedged card also reports Loader, where a push fails
+# anyway and only a reboot helps.
+needs_firmware() {
+	run "$pkg/usr/bin/pcie_upgrade_tool" -s "$bdf" td | grep -q 'Mode=MaskROM'
+}
+
+# Spaces out pushes to a card that keeps returning to MaskROM.
+push_due() {
+	now=$(date +%s)
+	[ "$now" -ge "$next_push" ] && return 0
+	note "card $bdf is in MaskROM; next firmware push in $((next_push - now))s"
+	return 1
+}
+
+push_firmware() {
+	next_push=$(($(date +%s) + push_delay))
+	push_delay=$(backoff "$push_delay")
+	log "card $bdf is in MaskROM; pushing firmware"
+	if out=$(run "$pkg/usr/bin/pcie_upgrade_tool" -s "$bdf" uf \
+		"$pkg/usr/lib/firmware/rknn3_rk1820.img" -reset); then
+		log "firmware pushed"
+	else
+		log "firmware push failed: $(printf '%s\n' "$out" | tail -n 3 | tr '\n' ' ')"
+	fi
+}
+
+alive() {
+	[ -n "$1" ] || return 1
+	state=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1)
+	[ -n "$state" ] && [ "$state" != Z ]
+}
+
+# Its own session, so stopping it also stops the per-card child it spawns.
+start_proxy() {
+	LD_LIBRARY_PATH="$pkg/usr/lib" setsid "$pkg/usr/bin/rknn3_transfer_proxy" &
+	proxy_pid=$!
+	proxy_started=$(date +%s)
+	log "started rknn3_transfer_proxy (pid $proxy_pid)"
+}
+
+stop_proxy() {
+	[ -n "$proxy_pid" ] || return 0
+	kill -TERM "-$proxy_pid" 2>/dev/null
+	i=0
+	while alive "$proxy_pid" && [ "$i" -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	kill -KILL "-$proxy_pid" 2>/dev/null
+	wait "$proxy_pid" 2>/dev/null
+	proxy_pid=
+}
+
+supervise() {
+	delay=$RK1820_RETRY_MIN
+	until find_bdf; do
+		log "pcie_upgrade_tool ld lists no card (if the driver was loaded after this app started, restart the app). Retrying in ${delay}s"
+		pause "$delay"
+		delay=$(backoff "$delay")
+	done
+	log "card at $bdf"
+	while :; do
+		if ! alive "$proxy_pid"; then
+			if [ -n "$proxy_pid" ]; then
+				log "rknn3_transfer_proxy exited; restarting it"
+				stop_proxy
+			fi
+			if needs_firmware && push_due; then push_firmware; fi
+			start_proxy
+		elif healthy; then
+			note "card $bdf is Online, health OK"
+			push_delay=$RK1820_RETRY_MIN
+			next_push=0
+		elif [ $(($(date +%s) - proxy_started)) -lt "$RK1820_GRACE" ]; then
+			note "waiting for card $bdf to report Online"
+		elif needs_firmware; then
+			if push_due; then
+				stop_proxy
+				push_firmware
+				start_proxy
+			fi
+		else
+			note "card $bdf is not healthy and not in MaskROM; not pushing firmware (a reboot clears a wedged card)"
+		fi
+		pause "$RK1820_POLL"
+	done
+}
+
+shutdown() {
+	trap - TERM INT
+	[ -n "$waiting" ] && kill "$waiting" 2>/dev/null
+	stop_proxy
+	log "stopped; the card keeps its firmware"
+	exit 0
+}
+
+trap shutdown TERM INT
+cd "$RK1820_TMP" || exit 1
+: >"$RK1820_TMP/rknnsmi.lock" && chmod 0666 "$RK1820_TMP/rknnsmi.lock"
+
+# Exiting is not an option: Vagus restarts a stopped app only when the user
+# has turned its watchdog on.
+if ! find_node; then
+	log "no $RK1820_DEV/pcie-rkep-* node: no RK1820 card here, or the pcie-rkep driver is not loaded. Idling."
+	idle_forever
+fi
+
+prepare_package
+publish_libs || log "could not publish the client libraries under $RK1820_SHARE/rk1820"
+supervise
