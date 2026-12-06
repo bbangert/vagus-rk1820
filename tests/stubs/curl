@@ -1,0 +1,12 @@
+#!/bin/sh
+# Serves $STUB_DIR/download as whatever URL is asked for, or fails like an
+# offline board when it is absent.
+echo "curl $*" >>"$STUB_DIR/calls"
+out=
+while [ $# -gt 0 ]; do
+	case $1 in -o) out=$2; shift ;; esac
+	shift
+done
+[ -f "$STUB_DIR/slow" ] && exec sleep 30
+[ -f "$STUB_DIR/download" ] || exit 6
+cp "$STUB_DIR/download" "$out"

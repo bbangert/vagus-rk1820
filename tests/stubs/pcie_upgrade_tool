@@ -1,0 +1,26 @@
+#!/bin/sh
+# Stand-in for Rockchip's tool. Card state lives in $STUB_DIR/mode and
+# $STUB_DIR/health; every call is logged so tests can count them.
+echo "tool $*" >>"$STUB_DIR/calls"
+esc=$(printf '\033')
+case $* in
+ld)
+	[ -f "$STUB_DIR/nocard" ] && { echo "not found any devices!"; exit 1; }
+	printf '%s[32mDevNo=1\tAddr=%s%s[0m\n' "$esc" "${STUB_BDF:-0000:01:00.0}" "$esc"
+	;;
+"-s ${STUB_BDF:-0000:01:00.0} td")
+	printf 'Test Device Start\nMode=%s\nTest Device OK\n' "$(cat "$STUB_DIR/mode")"
+	;;
+"-s ${STUB_BDF:-0000:01:00.0} uf "*/usr/lib/firmware/rknn3_rk1820.img" -reset")
+	[ -f "$4" ] || exit 2
+	rc=$(cat "$STUB_DIR/uf_rc" 2>/dev/null || echo 0)
+	[ "$rc" = 0 ] || { echo "check ddr load addr request failed"; exit "$rc"; }
+	echo Loader >"$STUB_DIR/mode"
+	echo OK >"$STUB_DIR/health"
+	echo "Upgrade firmware ok."
+	;;
+*)
+	echo "FORBIDDEN $*" >>"$STUB_DIR/calls"
+	exit 99
+	;;
+esac

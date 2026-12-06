@@ -1,0 +1,12 @@
+#!/bin/sh
+# Spawns a child as the real proxy does, so tests can see it stopped too.
+sleep 1000 &
+child=$!
+echo "$$" >"$STUB_DIR/proxy.pid"
+echo "$child" >"$STUB_DIR/proxy.child"
+echo "proxy start $$ lib=$LD_LIBRARY_PATH" >>"$STUB_DIR/calls"
+trap 'echo "proxy stop $$" >>"$STUB_DIR/calls"; kill "$child"; exit 0' TERM
+while :; do
+	sleep 1 &
+	wait $!
+done

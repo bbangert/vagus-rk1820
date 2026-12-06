@@ -1,0 +1,14 @@
+#!/bin/sh
+echo "smi $*" >>"$STUB_DIR/calls"
+[ "$*" = info ] || { echo "FORBIDDEN smi $*" >>"$STUB_DIR/calls"; exit 99; }
+if [ "$(cat "$STUB_DIR/mode")" != Loader ]; then
+	echo "no device online"
+	exit 255
+fi
+health=$(cat "$STUB_DIR/health")
+# Only the device row rk1820-run reads; the rest of the real table is omitted.
+cat <<TABLE
+| 0     Online          | $health            | 1631          | 0                    |
+| 0     RK1820          | 0000:01:00.0  | 26            | 31 / 2560            |
+TABLE
+exit 251
