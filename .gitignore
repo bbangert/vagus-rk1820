@@ -1,0 +1,2 @@
+# Rockchip's package must never be committed: this repo ships no Rockchip files.
+*.deb
