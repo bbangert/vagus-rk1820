@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck -s sh rk1820/rootfs/usr/bin/rk1820-run tests/*.sh tests/stubs/*
+
+      - name: YAML parses
+        run: |
+          for f in repository.yaml rk1820/config.yaml .github/workflows/*.yml; do
+            ruby -ryaml -e 'YAML.safe_load(File.read(ARGV[0]))' "$f" || { echo "::error file=$f::invalid YAML"; exit 1; }
+          done
+
+      - name: No binaries or packages in the repo
+        run: |
+          found=$(git ls-files -z | xargs -0 file --mime-type | grep -Ev ': (text/|inode/x-empty|application/json)' || true)
+          [ -z "$found" ] || { echo "::error::non-text files: $found"; exit 1; }
+
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        shell: [dash, busybox sh]
+    steps:
+      - uses: actions/checkout@v4
+
+      - if: matrix.shell == 'busybox sh'
+        run: sudo apt-get update && sudo apt-get install -y busybox
+
+      - name: Tests
+        run: RK1820_SH="${{ matrix.shell }}" sh tests/run.sh
+
+      - name: Mutations
+        run: RK1820_SH="${{ matrix.shell }}" sh tests/mutations.sh
+
+  image:
+    needs: [lint, test]
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ref
+        run: |
+          version=$(sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' rk1820/config.yaml)
+          image=$(sed -n 's/^image: *//p' rk1820/config.yaml)
+          [ -n "$version" ] && [ -n "$image" ] || { echo "::error::version or image missing from rk1820/config.yaml"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match config.yaml version $version"
+            exit 1
+          fi
+          echo "ref=$image:$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: docker build -t rk1820:ci rk1820
+
+      - name: Tests inside the image
+        run: docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint sh rk1820:ci -c 'sh tests/run.sh && sh tests/mutations.sh'
+
+      - if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Vagus pulls exactly <image>:<version>, so a published version is never
+      # replaced: an installed board would silently change under its users.
+      - if: github.ref_type == 'tag'
+        name: Push
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          if docker manifest inspect "$REF" >/dev/null 2>&1; then
+            echo "::error::$REF is already published"
+            exit 1
+          fi
+          docker tag rk1820:ci "$REF"
+          docker push "$REF"
