@@ -297,6 +297,7 @@ test_offline_restart() {
 	wait_for "proxy" proxy_starts 1
 	expect_count "^curl " 0
 	expect_count " uf " 0
+	logged "using RKNN3 1.2.0 from the cached copy" || fail "cached start did not name the package"
 	stop
 }
 
